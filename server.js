@@ -3,6 +3,7 @@ const { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFil
 const { join } = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { execFileSync } = require('node:child_process');
+const { inflateRawSync } = require('node:zlib');
 
 // ================= 1. 防崩溃全局保护 =================
 process.on('uncaughtException', (err) => {
@@ -50,11 +51,69 @@ async function downloadFile(url, dest) {
   console.log(`[INFO] 下载完成: ${dest}`);
 }
 
+/**
+ * 纯 Node.js 原生解压 ZIP（不依赖系统 unzip / tar 命令）
+ */
 function extractZip(zipPath, targetDir) {
-  try {
-    execFileSync('unzip', ['-oq', zipPath, '-d', targetDir]);
-  } catch {
-    execFileSync('tar', ['-xf', zipPath, '-C', targetDir]);
+  const buf = readFileSync(zipPath);
+  const resolvedTarget = resolve(targetDir);
+
+  // 从文件末尾向前定位 End of Central Directory (EOCD: 0x06054b50)
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('无效的 ZIP 文件：未找到中央目录结束标记');
+  }
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  let cdOffset = buf.readUInt32LE(eocdOffset + 16);
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (buf.readUInt32LE(cdOffset) !== 0x02014b50) {
+      throw new Error('无效的 ZIP 中央目录条目');
+    }
+
+    const compressionMethod = buf.readUInt16LE(cdOffset + 10);
+    const compressedSize = buf.readUInt32LE(cdOffset + 20);
+    const fileNameLen = buf.readUInt16LE(cdOffset + 28);
+    const extraLen = buf.readUInt16LE(cdOffset + 30);
+    const commentLen = buf.readUInt16LE(cdOffset + 32);
+    const localHeaderOffset = buf.readUInt32LE(cdOffset + 42);
+
+    const fileName = buf.toString('utf8', cdOffset + 46, cdOffset + 46 + fileNameLen);
+    cdOffset += 46 + fileNameLen + extraLen + commentLen;
+
+    // 防止路径穿越攻击
+    const outPath = resolve(resolvedTarget, fileName);
+    if (!outPath.startsWith(resolvedTarget + sep) && outPath !== resolvedTarget) {
+      continue;
+    }
+
+    if (fileName.endsWith('/')) {
+      mkdirSync(outPath, { recursive: true });
+      continue;
+    }
+
+    // 读取本地文件头定位数据起始偏移
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const compressedData = buf.subarray(dataStart, dataStart + compressedSize);
+
+    mkdirSync(dirname(outPath), { recursive: true });
+
+    if (compressionMethod === 0) {
+      writeFileSync(outPath, compressedData);
+    } else if (compressionMethod === 8) {
+      writeFileSync(outPath, inflateRawSync(compressedData));
+    } else {
+      throw new Error(`不支持的 ZIP 压缩算法: ${compressionMethod}`);
+    }
   }
 }
 
