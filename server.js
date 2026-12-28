@@ -41,7 +41,7 @@ const CUSTOM_ENV = {
 async function downloadFile(url, dest) {
   console.log(`[INFO] 正在下载: ${url}`);
   const res = await fetch(url, {
-    headers: { 'User-Agent': 'Node-SubStore-Launcher' },
+    headers: { 'User-Agent': 'curl/8.7.1' },
   });
   if (!res.ok) {
     throw new Error(`下载失败 (${res.status} ${res.statusText}): ${url}`);
