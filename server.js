@@ -1,143 +1,167 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { execSync, spawn } from 'node:child_process';
+#!/usr/bin/env node
+const { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { pipeline } = require('node:stream/promises');
+const { execFileSync } = require('node:child_process');
 
-const BIN_PATH = path.resolve('./sb/sing-box');
-const CONFIG_PATH = path.resolve('./config.json');
-const PORT = Number(process.env.SERVER_PORT || process.env.PORT) || 27281;
-const UUID = 'b02ce461-ac2f-4bc2-921e-99a014cb0a40';
+// ================= 1. 防崩溃全局保护 =================
+process.on('uncaughtException', (err) => {
+  console.error('[WARN] 捕获到未处理异常 (进程已保活):', err.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[WARN] 捕获到未处理 Promise 拒绝 (进程已保活):', reason);
+});
 
-function writeConfig() {
-  console.log(`[INFO] 准备写入配置文件:${CONFIG_PATH}`);
-  if (fs.existsSync(CONFIG_PATH)){ 
-    console.log(`[INFO] 检测到${CONFIG_PATH}已存在，跳过文件写入`);
-    return; 
-  }
-  const config = {
-    log: { level: 'warn' },
-    inbounds: [
-      {
-        type: "vless",
-        tag: "vless-reality-in",
-        listen: "::",
-        listen_port: PORT,
-        users: [
-          {
-            uuid: UUID,
-            flow: "xtls-rprx-vision"
-          }
-        ],
-        tls: {
-          enabled: true,
-          server_name: "www.microsoft.com",
-          reality: {
-            enabled: true,
-            handshake: {
-              server: "www.microsoft.com",
-              server_port: 443
-            },
-            private_key: "YPYzmoM6-VuliiHZLhjPGUwFXrQt-trzvfwcTx1G_Fk",
-            short_id: [
-              "9b4a56c8a6aa76ba"
-            ]
-          }
-        }
-      }
-    ],
-    outbounds: [{ type: 'direct', tag: 'direct' }]
-  };
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
-  console.log('[INFO] 配置文件写入成功！');
-}
+// ================= 2. 配置区 =================
+const BASE_DIR = __dirname;
+const FRONTEND_DIR = join(BASE_DIR, 'dist');
+const DATA_DIR = join(BASE_DIR, 'data');
+const BUNDLE_FILE = join(BASE_DIR, 'sub-store.bundle.js');
+const LOCAL_MANIFEST_FILE = join(BASE_DIR, 'runtime-manifest.json');
 
-/**
- * 自动识别容器 CPU 架构
- */
-function getArch() {
-  const arch = os.arch();
-  if (arch === 'x64') return 'amd64';
-  if (arch === 'arm64') return 'arm64';
-  throw new Error(`不支持的 CPU 架构: ${arch}`);
-}
+const MANIFEST_URL = 'https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/runtime-manifest.json';
+const BUNDLE_URL = 'https://github.com/sub-store-org/Sub-Store/releases/latest/download/sub-store.bundle.js';
+const FRONTEND_URL = 'https://github.com/sub-store-org/Sub-Store-Front-End/releases/latest/download/dist.zip';
 
-/**
- * 检测并自动下载最新版 sing-box
- */
-async function ensureSingBox() {
-  if (fs.existsSync(BIN_PATH)) {
-    console.log('[INFO] 检测到 sing-box 已存在，跳过下载。');
-    return;
-  }
+// 自动适配 KataBump 分配的端口
+const PORT = Number(process.env.SERVER_PORT || process.env.PORT) || 20116;
+const API_PATH = process.env.API_PATH || '/eb0a12561c46d98412b6e62926cea3d2';
+const CORS_ALLOWED_ORIGINS = process.env.CORS_ALLOWED_ORIGINS || '*';
 
-  console.log('[INFO] 未找到 sing-box，正在获取最新版本号...');
-  const arch = getArch();
+const CUSTOM_ENV = {
+  SUB_STORE_BACKEND_MERGE: 'true',
+  SUB_STORE_FRONTEND_PATH: FRONTEND_DIR,
+  SUB_STORE_CORS_ALLOWED_ORIGINS: CORS_ALLOWED_ORIGINS,
+  SUB_STORE_FRONTEND_BACKEND_PATH: API_PATH,
+  SUB_STORE_DATA_BASE_PATH: DATA_DIR,
+  SUB_STORE_BACKEND_API_PORT: String(PORT),
+};
+// ===============================================
 
-  // 1. 请求 GitHub API 获取最新正式版 Release 信息
-  const res = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases/latest', {
-    headers: { 
-        'Accept': 'application/json'
-    }
+async function downloadFile(url, dest) {
+  console.log(`[INFO] 正在下载: ${url}`);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Node-SubStore-Launcher' },
   });
   if (!res.ok) {
-    throw new Error(`获取 GitHub Release 失败: HTTP ${res.status}`);
+    throw new Error(`下载失败 (${res.status} ${res.statusText}): ${url}`);
   }
+  await pipeline(res.body, createWriteStream(dest));
+  console.log(`[INFO] 下载完成: ${dest}`);
+}
 
-  const release = await res.json();
-  const version = release.name;
-  console.log(`########## sing-box version: ${version}`);
-  const fileName = `sing-box-${version}-linux-${arch}`;
-  const tarName = `${fileName}.tar.gz`;
-  const downloadUrl = `https://github.com/SagerNet/sing-box/releases/latest/download/${tarName}`;
-
-  console.log(`[INFO] 正在下载最新版 sing-box v${version} (${arch})...`);
-  const fileRes = await fetch(downloadUrl);
-  if (!fileRes.ok) {
-    throw new Error(`下载失败: HTTP ${fileRes.status}`);
+function extractZip(zipPath, targetDir) {
+  try {
+    execFileSync('unzip', ['-oq', zipPath, '-d', targetDir]);
+  } catch {
+    execFileSync('tar', ['-xf', zipPath, '-C', targetDir]);
   }
-
-  const buffer = Buffer.from(await fileRes.arrayBuffer());
-  const tarPath = path.resolve(`./${tarName}`);
-  fs.writeFileSync(tarPath, buffer);
-
-  console.log('[INFO] 正在解压 sing-box...');
-  execSync(`tar -xzf "${tarPath}" -C .`);
-  fs.renameSync(path.resolve(`./${fileName}`), './sb');
-
-  fs.chmodSync(BIN_PATH, 0o755);
-   fs.rmSync(tarPath, { force: true });
-  console.log(`[INFO] sing-box v${version} 安装完成！`);
 }
 
 /**
- * 启动并守护 sing-box 进程
+ * 检查远端 runtime-manifest.json 是否与本地一致
+ * 返回 { needUpdate: boolean, remoteText: string | null }
  */
-function startCore() {
-  console.log(`[INFO] 正在启动 sing-box (端口: ${PORT})...`);
+async function checkManifestUpdate() {
+  // 若本地缺少核心文件，直接判定需要更新
+  if (!existsSync(BUNDLE_FILE) || !existsSync(join(FRONTEND_DIR, 'index.html'))) {
+    console.log('[INFO] 检测到本地文件缺失，准备下载...');
+    return { needUpdate: true, remoteText: null };
+  }
 
-  const child = spawn(BIN_PATH, ['run', '-c', CONFIG_PATH], {
-    stdio: 'inherit'
-  });
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000); // 8秒超时防止卡死启动
 
-  // 输出标准就绪日志，触发 Pterodactyl/Nodaroo 面板状态变为 Running
-  setTimeout(() => {
-    console.log(`Server started and listening on 0.0.0.0:${PORT}`);
-  }, 1500);
+    const res = await fetch(MANIFEST_URL, {
+      headers: { 'User-Agent': 'Node-SubStore-Launcher' },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
 
-  child.on('exit', (code) => {
-    console.error(`[WARN] sing-box 意外退出 (退出码: ${code})，3 秒后自动重启...`);
-    setTimeout(startCore, 3000);
-  });
+    if (!res.ok) {
+      console.warn(`[WARN] 检查更新失败 (HTTP ${res.status})，跳过更新并直接使用本地缓存。`);
+      return { needUpdate: false, remoteText: null };
+    }
+
+    const remoteText = (await res.text()).trim();
+    const localText = existsSync(LOCAL_MANIFEST_FILE)
+      ? readFileSync(LOCAL_MANIFEST_FILE, 'utf-8').trim()
+      : '';
+
+    if (remoteText !== localText) {
+      let versionHint = '';
+      try {
+        const parsed = JSON.parse(remoteText);
+        if (parsed.version) versionHint = ` (v${parsed.version})`;
+      } catch {}
+      console.log(`[INFO] 发现 Sub-Store 新版本${versionHint}，准备更新...`);
+      return { needUpdate: true, remoteText };
+    }
+
+    console.log('[INFO] 当前已是最新版本，直接启动。');
+    return { needUpdate: false, remoteText: null };
+  } catch (err) {
+    console.warn(`[WARN] 检查更新网络超时或异常 (${err.message})，跳过更新并直接使用本地缓存。`);
+    return { needUpdate: false, remoteText: null };
+  }
 }
 
-// 主入口
-(async () => {
-  try {
-    await ensureSingBox();
-    writeConfig(); 
-    startCore();
-  } catch (err) {
-    console.error('[ERROR] 启动失败:', err);
-    process.exit(1);
+async function prepareFiles() {
+  mkdirSync(DATA_DIR, { recursive: true });
+
+  const forceUpdate = process.env.AUTO_UPDATE === 'true';
+  let needUpdate = forceUpdate;
+  let remoteManifestText = null;
+
+  if (!forceUpdate) {
+    const checkResult = await checkManifestUpdate();
+    needUpdate = checkResult.needUpdate;
+    remoteManifestText = checkResult.remoteText;
+  } else {
+    console.log('[INFO] 检测到 AUTO_UPDATE=true，强制重新下载最新文件...');
   }
-})();
+
+  if (needUpdate) {
+    // 1. 下载最新后端 bundle
+    await downloadFile(BUNDLE_URL, BUNDLE_FILE);
+
+    // 2. 下载并覆盖前端 dist
+    const zipPath = join(BASE_DIR, 'dist.zip');
+    try {
+      await downloadFile(FRONTEND_URL, zipPath);
+      rmSync(FRONTEND_DIR, { recursive: true, force: true });
+      extractZip(zipPath, BASE_DIR);
+      mkdirSync(FRONTEND_DIR, { recursive: true });
+    } finally {
+      if (existsSync(zipPath)) {
+        rmSync(zipPath, { force: true });
+      }
+    }
+
+    // 3. 全部下载解压成功后，保存最新的 manifest 记录
+    if (!remoteManifestText) {
+      try {
+        const res = await fetch(MANIFEST_URL);
+        if (res.ok) remoteManifestText = (await res.text()).trim();
+      } catch {}
+    }
+    if (remoteManifestText) {
+      writeFileSync(LOCAL_MANIFEST_FILE, remoteManifestText, 'utf-8');
+    }
+  }
+}
+
+async function main() {
+  await prepareFiles();
+
+  Object.assign(process.env, CUSTOM_ENV);
+  process.chdir(DATA_DIR);
+
+  require(BUNDLE_FILE);
+}
+
+main().catch((err) => {
+  console.error('[ERROR] 启动失败:', err);
+  process.exit(1);
+});
