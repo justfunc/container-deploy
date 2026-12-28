@@ -122,7 +122,6 @@ function extractZip(zipPath, targetDir) {
  * 返回 { needUpdate: boolean, remoteText: string | null }
  */
 async function checkManifestUpdate() {
-  // 若本地缺少核心文件，直接判定需要更新
   if (!existsSync(BUNDLE_FILE) || !existsSync(join(FRONTEND_DIR, 'index.html'))) {
     console.log('[INFO] 检测到本地文件缺失，准备下载...');
     return { needUpdate: true, remoteText: null };
@@ -130,8 +129,7 @@ async function checkManifestUpdate() {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000); // 8秒超时防止卡死启动
-
+    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(MANIFEST_URL, {
       headers: { 'User-Agent': 'Node-SubStore-Launcher' },
       signal: controller.signal,
@@ -139,7 +137,7 @@ async function checkManifestUpdate() {
     clearTimeout(timer);
 
     if (!res.ok) {
-      console.warn(`[WARN] 检查更新失败 (HTTP ${res.status})，跳过更新并直接使用本地缓存。`);
+      console.warn(`[WARN] 检查更新失败 (HTTP ${res.status})，跳过更新。`);
       return { needUpdate: false, remoteText: null };
     }
 
@@ -149,19 +147,14 @@ async function checkManifestUpdate() {
       : '';
 
     if (remoteText !== localText) {
-      let versionHint = '';
-      try {
-        const parsed = JSON.parse(remoteText);
-        if (parsed.version) versionHint = ` (v${parsed.version})`;
-      } catch {}
-      console.log(`[INFO] 发现 Sub-Store 新版本${versionHint}，准备更新...`);
+      console.log('[INFO] 发现 Sub-Store 新版本，准备更新...');
       return { needUpdate: true, remoteText };
     }
 
     console.log('[INFO] 当前已是最新版本，直接启动。');
     return { needUpdate: false, remoteText: null };
   } catch (err) {
-    console.warn(`[WARN] 检查更新网络超时或异常 (${err.message})，跳过更新并直接使用本地缓存。`);
+    console.warn(`[WARN] 检查更新网络异常 (${err.message})，跳过更新。`);
     return { needUpdate: false, remoteText: null };
   }
 }
@@ -177,15 +170,11 @@ async function prepareFiles() {
     const checkResult = await checkManifestUpdate();
     needUpdate = checkResult.needUpdate;
     remoteManifestText = checkResult.remoteText;
-  } else {
-    console.log('[INFO] 检测到 AUTO_UPDATE=true，强制重新下载最新文件...');
   }
 
   if (needUpdate) {
-    // 1. 下载最新后端 bundle
     await downloadFile(BUNDLE_URL, BUNDLE_FILE);
 
-    // 2. 下载并覆盖前端 dist
     const zipPath = join(BASE_DIR, 'dist.zip');
     try {
       await downloadFile(FRONTEND_URL, zipPath);
@@ -198,7 +187,6 @@ async function prepareFiles() {
       }
     }
 
-    // 3. 全部下载解压成功后，保存最新的 manifest 记录
     if (!remoteManifestText) {
       try {
         const res = await fetch(MANIFEST_URL);
