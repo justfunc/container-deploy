@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 const { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
-const { join } = require('node:path');
+const { dirname, join, resolve, sep } = require('node:path');
 const { pipeline } = require('node:stream/promises');
 const { execFileSync } = require('node:child_process');
 const { inflateRawSync } = require('node:zlib');
